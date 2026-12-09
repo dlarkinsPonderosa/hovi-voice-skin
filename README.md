@@ -18,8 +18,8 @@ Its face is drawn live on its screen, like lit glass: lens eyes with glints that
 
 Hovi follows **Overlay mode** in Kiosk Satellite's **Voice Satellite > Appearance**:
 
-- **Full screen:** Hovi fills the screen with the conversation beside it on a landscape screen, or below it on a portrait one. The conversation is Hovi's name, what you said, the answer, and a line for each thing it did, such as locking a door.
-- **Docked:** a small bubble near the bottom: a little Hovi beside what you said and the answer, up to three lines. There's no name or list of actions; the latest action shows until the answer arrives.
+- **Full screen:** Hovi fills the screen with the conversation beside it on a landscape screen, or below it on a portrait one. The conversation is Hovi's name, what you said, the answer, and a line for each thing it did, such as locking a door. A long answer that doesn't fit scrolls along as it is read out, keeping the part being spoken in view, and settles on the end when Hovi finishes.
+- **Docked:** a small bubble near the bottom: a little Hovi beside what you said and the answer, three lines at a time, scrolling as it is read. There's no name or list of actions; the latest action shows until the answer arrives.
 
 The answer is always white, in a plain font chosen for reading. The other lines (the name, what you said and the actions) take the colour of Hovi's lights, lifted until it reads on black, so they change colour with the holiday. With **Accent font** on **Holiday**, they change font too.
 

@@ -7,7 +7,6 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.SystemClock;
-import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -88,6 +87,21 @@ final class SkinController {
     volatile Variant variant = Variant.of("", Collections.<String>emptyList());
     /** The showing view. Touched on the main thread only. */
     private SkinView view;
+    /** True while the answer is still arriving (voice.text streaming). */
+    private volatile boolean streaming;
+    /** False on a KS without voice.state: then the reading pace runs from when the answer shows. */
+    private volatile boolean stateHeard;
+    /** When the answer started playing (uptime ms), or 0 while it isn't. */
+    private volatile long speakingSince;
+    /** True once this turn's answer has finished playing. */
+    private volatile boolean spokeAll;
+    /** When the answer first showed (uptime ms), for a KS without voice.state; 0 with none. */
+    private volatile long answerSince;
+    /**
+     * How fast the voice reads, in characters a second. Piper and Kokoro voices read about 15; each long answer that
+     * plays through nudges it towards what this kiosk's voice really does, so a slower or faster voice keeps pace.
+     */
+    private volatile float charsPerSecond = 15;
 
     synchronized void start(PluginHost host) {
         this.host = host;
@@ -101,6 +115,7 @@ final class SkinController {
         }
         try {
             host.subscribe("voice.state");
+            stateHeard = true;
         } catch (IllegalArgumentException | UnsupportedOperationException olderHost) {
             // Without it the face guesses the phase from the words.
         }
@@ -141,7 +156,7 @@ final class SkinController {
                 Map<?, ?> voice = (Map<?, ?>) data;
                 if (!skinHeard) selected = Boolean.TRUE.equals(voice.get("skinSelected"));
                 if ("hidden".equals(overlay) && voice.get("overlay") instanceof String) overlay = (String) voice.get("overlay");
-                if (voice.get("state") instanceof String) state = (String) voice.get("state");
+                if (voice.get("state") instanceof String) changeState((String) voice.get("state"));
                 update();
             }
         });
@@ -226,7 +241,7 @@ final class SkinController {
             return;
         } else if ("ks.voice.state".equals(event)) {
             Object value = payload.get("state");
-            state = value instanceof String ? (String) value : "idle";
+            changeState(value instanceof String ? (String) value : "idle");
             return;
         } else if ("ks.voice.text".equals(event)) {
             words(payload);
@@ -245,6 +260,55 @@ final class SkinController {
             return;
         }
         update();
+    }
+
+    /** Follows the answer playing, to pace the scroll: it starts with responding and has all been read when that ends. */
+    private void changeState(String next) {
+        String before = state;
+        state = next;
+        boolean was = "responding".equals(before);
+        boolean is = "responding".equals(next);
+        long now = SystemClock.uptimeMillis();
+        if (is && !was) {
+            speakingSince = now;
+            spokeAll = false;
+        } else if (was && !is) {
+            if (speakingSince > 0) learnPace(now - speakingSince);
+            speakingSince = 0;
+            spokeAll = true;
+        } else if ("listening".equals(next)) {
+            // A new turn, or a follow up question
+            speakingSince = 0;
+            spokeAll = false;
+        }
+        kickReader();
+    }
+
+    /** Nudge the reading rate towards a whole answer's: only long ones, fully arrived, so pauses and chimes count little. */
+    private void learnPace(long ms) {
+        int length = answer.length();
+        if (streaming || length < 120 || ms < 3000) return;
+        float measured = length * 1000f / ms;
+        charsPerSecond = Math.max(9, Math.min(24, charsPerSecond * 0.7f + measured * 0.3f));
+    }
+
+    /** Where the voice is in the answer, for ReadAlong. */
+    private final ReadAlong.Clock clock = new ReadAlong.Clock() {
+        @Override public float spoken() {
+            long since = stateHeard ? speakingSince : answerSince;
+            if (since > 0) return (SystemClock.uptimeMillis() - since) / 1000f * charsPerSecond;
+            return spokeAll ? Float.POSITIVE_INFINITY : 0;
+        }
+
+        @Override public boolean speaking() {
+            if (stateHeard) return speakingSince > 0;
+            return answerSince > 0 && spoken() < answer.length();
+        }
+    };
+
+    private void kickReader() {
+        SkinView current = view;
+        if (current != null) current.post(current::follow);
     }
 
     /** Which part of the turn the face is in: listening, thinking, answering or resting. */
@@ -268,6 +332,9 @@ final class SkinController {
     private void words(Map<?, ?> text) {
         command = text.get("command") instanceof String ? (String) text.get("command") : "";
         answer = text.get("answer") instanceof String ? (String) text.get("answer") : "";
+        streaming = Boolean.TRUE.equals(text.get("streaming"));
+        if (answer.isEmpty()) answerSince = 0;
+        else if (answerSince == 0) answerSince = SystemClock.uptimeMillis();
         Object tools = text.get("tools");
         tool = tools instanceof List && !((List<?>) tools).isEmpty() ? String.valueOf(((List<?>) tools).get(((List<?>) tools).size() - 1)) : "";
         StringBuilder lines = new StringBuilder();
@@ -347,6 +414,8 @@ final class SkinController {
         muted = false;
         command = answer = tool = tools = "";
         panelShare = 0;
+        streaming = stateHeard = spokeAll = false;
+        speakingSince = answerSince = 0;
         background = null;
         textScale = 1;
         reactive = true;
@@ -392,6 +461,10 @@ final class SkinController {
         private final TextView name;
         private final TextView actions;
         private final LinearLayout card;
+        /** Scrolls the words along as a long answer is read out. */
+        private final ReadAlong reader;
+        /** The answer last shown, to tell a new turn from more of the same answer. */
+        private String shownAnswer = "";
         /** Full screen on a wide screen only: the robot and words side by side, which make room for a result panel. */
         private LinearLayout row;
         private int robotSize;
@@ -420,10 +493,12 @@ final class SkinController {
                 card.addView(robot, new LinearLayout.LayoutParams(faceSize, faceSize));
                 LinearLayout words = new LinearLayout(context);
                 words.setOrientation(LinearLayout.VERTICAL);
-                answered.setMaxLines(3);
-                answered.setEllipsize(TextUtils.TruncateAt.END);
+                // Three lines of the answer, scrolled along as it is read (restyle sets the height)
+                reader = new ReadAlong(context, answered, clock);
+                reader.setFadingEdgeLength(theme.px(12));
+                reader.addView(answered, new FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
                 words.addView(said);
-                words.addView(answered);
+                words.addView(reader, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
                 LinearLayout.LayoutParams wordsParams = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1);
                 wordsParams.leftMargin = theme.px(12);
                 card.addView(words, wordsParams);
@@ -439,6 +514,14 @@ final class SkinController {
                 LinearLayout words = new LinearLayout(context);
                 words.setOrientation(LinearLayout.VERTICAL);
                 words.setGravity(wide ? Gravity.CENTER_VERTICAL : Gravity.CENTER_HORIZONTAL);
+                // Room for the answer's glow at the top and bottom of the scrolled words
+                words.setPadding(0, theme.px(8), 0, theme.px(8));
+                // The words scroll when they don't fit: beside the robot they fill its height and stay centred while
+                // short; under it they take what's left below the robot.
+                reader = new ReadAlong(context, answered, clock);
+                reader.setFadingEdgeLength(theme.px(40));
+                reader.setFillViewport(wide);
+                reader.addView(words, new FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
                 for (TextView line : new TextView[] {name, said, answered, actions}) {
                     line.setGravity(wide ? Gravity.START : Gravity.CENTER);
                     LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -452,14 +535,14 @@ final class SkinController {
                 if (wide) {
                     LinearLayout.LayoutParams beside = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1);
                     beside.leftMargin = theme.px(16);
-                    layout.addView(words, beside);
+                    layout.addView(reader, beside);
                     layout.setPadding(0, 0, side, 0);
                     row = layout;
                     robotSize = size;
                 } else {
                     LinearLayout.LayoutParams below = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
                     below.topMargin = theme.px(8);
-                    layout.addView(words, below);
+                    layout.addView(reader, below);
                     layout.setPadding(side, 0, side, 0);
                 }
                 addView(layout, new FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
@@ -523,6 +606,8 @@ final class SkinController {
             name.setAlpha(0.85f);
             answered.setTextColor(0xFFF2F5F8);
             answered.setShadowLayer(ksTheme.px(7), 0, 0, (color & 0x00FFFFFF) | 0x59000000);
+            // The bubble shows three lines of the answer in its font and size, and scrolls the rest
+            if (docked) reader.maxHeight(answered.getLineHeight() * 3 + answered.getPaddingTop() + answered.getPaddingBottom());
             robot.invalidate();
         }
 
@@ -547,6 +632,10 @@ final class SkinController {
         }
 
         void refresh() {
+            String now = answer;
+            // A different answer, not more of the one showing: start again at the top
+            if (now.isEmpty() || !now.startsWith(shownAnswer)) reader.reset();
+            shownAnswer = now;
             said.setText(command.isEmpty() ? "" : "> " + command);
             said.setVisibility(command.isEmpty() ? GONE : VISIBLE);
             String called = robotName;
@@ -563,6 +652,12 @@ final class SkinController {
                 actions.setVisibility(tools.isEmpty() ? GONE : VISIBLE);
                 makeRoomForPanel();
             }
+            reader.kick();
+        }
+
+        /** The voice started or stopped: move the words on. */
+        void follow() {
+            reader.kick();
         }
 
         /**
