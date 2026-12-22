@@ -31,6 +31,12 @@ final class SkinController {
     static final String KEY = Brand.KEY;
     /** Where the docked bubble sits above the bottom edge, in dp. */
     static final int DOCK_INSET = 24;
+    /**
+     * The robot pops in with no entrance and only fades (full screen) or slides (bubble) on the way out, over this long.
+     * Kiosk Satellite only shows the overlay once Home Assistant has started the turn, a few hundred ms after the wake
+     * word, so any entrance made it feel later still: 300 ms fade until 0.6.11, 100 ms in 0.6.11, none since 0.6.12.
+     */
+    static final int EXIT_MS = 200;
     static final String[] EVENTS = {"voice.skin", "voice.overlay", "voice.level", "voice.text", "voice.appearance"};
     static final String FOLLOW = "Follow Home Assistant";
 
@@ -383,17 +389,17 @@ final class SkinController {
             host.hideOverlay(KEY);
             level = 0;
         } else if ("full".equals(want)) {
-            host.showOverlay(KEY, animated(OverlaySpec.fullScreen().onTop(true).touchable(false).closeOnBack(false), OverlaySpec.FADE, 300), new Skin(false));
+            host.showOverlay(KEY, leaving(OverlaySpec.fullScreen().onTop(true).touchable(false).closeOnBack(false), OverlaySpec.FADE), new Skin(false));
         } else {
             // A bubble at the bottom. Touches reach the dashboard around and under it.
-            host.showOverlay(KEY, animated(OverlaySpec.at(OverlaySpec.BOTTOM).inset(DOCK_INSET).onTop(true).touchable(false).closeOnBack(false), OverlaySpec.SLIDE, 250), new Skin(true));
+            host.showOverlay(KEY, leaving(OverlaySpec.at(OverlaySpec.BOTTOM).inset(DOCK_INSET).onTop(true).touchable(false).closeOnBack(false), OverlaySpec.SLIDE), new Skin(true));
         }
     }
 
-    /** Transitions, or none on Kiosk Satellite versions without them. */
-    private static OverlaySpec animated(OverlaySpec spec, String transition, int ms) {
+    /** Shows at once and leaves with this transition, or with none on Kiosk Satellite versions without them. */
+    private static OverlaySpec leaving(OverlaySpec spec, String exit) {
         try {
-            return spec.enter(transition).exit(transition).transitionDuration(ms);
+            return spec.enter(OverlaySpec.NONE).exit(exit).transitionDuration(EXIT_MS);
         } catch (LinkageError olderHost) {
             return spec;
         }
